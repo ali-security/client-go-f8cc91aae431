@@ -1,0 +1,118 @@
+name: seal-build
+
+# Authored for the sealed build: upstream k8s.io/client-go (the published
+# staging mirror of kubernetes/kubernetes) ships no GitHub Actions CI.
+# Mirrors kubernetes hack/make-rules/test.sh (release-1.35): unit tests run
+# with the race detector (KUBE_RACE defaults to "-race").
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Go packages to test (empty = ./...)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  module-zip:
+    name: Build module zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.6"
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Create module zip with golang.org/x/mod
+        run: |
+          set -euo pipefail
+          HELPER="$RUNNER_TEMP/helper"
+          TREE="$RUNNER_TEMP/tree/client-go"
+          DIST="$RUNNER_TEMP/dist"
+          mkdir -p "$HELPER" "$TREE" "$DIST"
+          # Copy the module tree without .git, then drop the sealing workflow so
+          # it never ships in the zip (upstream .github files stay).
+          tar --exclude=.git -cf - . | tar -xf - -C "$TREE"
+          rm -f "$TREE/.github/workflows/seal-build.yml"
+          rmdir "$TREE/.github/workflows"
+          cd "$HELPER"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	out, err := os.Create(os.Args[3])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer out.Close()
+          	mv := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	if err := zip.CreateFromDir(out, mv, os.Args[4]); err != nil {
+          		log.Fatal(err)
+          	}
+          }
+          EOF
+          go mod init helper
+          go get golang.org/x/mod@v0.24.0
+          go run . k8s.io/client-go v0.35.1 "$DIST/v0.35.1.zip" "$TREE"
+          ls -l "$DIST"
+          unzip -l "$DIST/v0.35.1.zip" | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/dist/v0.35.1.zip
+          if-no-files-found: error
+
+  test:
+    name: Unit tests (go test -race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.6"
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Test
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -uo pipefail
+          go version
+          go mod download
+          LOG="$RUNNER_TEMP/go-test.log"
+          set +e
+          go test -race -v -count=1 -timeout=40m ${{ inputs.test-filter || './...' }} > "$LOG" 2>&1
+          rc=$?
+          set -e
+          cat "$LOG"
+          echo "================ TEST SUMMARY ================"
+          echo "Command: go test -race -v -count=1 -timeout=40m ${{ inputs.test-filter || './...' }}"
+          awk '/^ok[ \t]/{n++} END{print "packages ok: " n+0}' "$LOG"
+          awk '/^FAIL[ \t]/{n++} END{print "packages failed: " n+0}' "$LOG"
+          awk '/^\?[ \t]/{n++} END{print "packages without test files: " n+0}' "$LOG"
+          awk '/^[ \t]*--- PASS:/{n++} END{print "tests passed (incl. subtests): " n+0}' "$LOG"
+          awk '/^[ \t]*--- FAIL:/{n++} END{print "tests failed (incl. subtests): " n+0}' "$LOG"
+          awk '/^[ \t]*--- SKIP:/{n++} END{print "tests skipped (incl. subtests): " n+0}' "$LOG"
+          awk '/WARNING: DATA RACE/{n++} END{print "data races reported: " n+0}' "$LOG"
+          echo "---- skipped tests with reason ----"
+          awk '/^[ \t]*--- SKIP:/{name=$3; getline r; sub(/^[ \t]+/, "", r); print "SKIP " name ": " r}' "$LOG"
+          echo "---- failed tests ----"
+          awk '/^[ \t]*--- FAIL:/{print}' "$LOG"
+          echo "go test exit code: $rc"
+          exit $rc
